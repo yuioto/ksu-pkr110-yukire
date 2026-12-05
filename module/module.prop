@@ -3,4 +3,4 @@ name=PKR110 yukire Companion
 version=v0.1.0
 versionCode=100
 author=yuioto
-description=Userspace companion module for OnePlus Ace 5 Pro (PKR110) yukire kernel.
+description=Userspace companion module for OnePlus Ace 5 Pro (PKR110) yukire kernel. Configures zswap with RAM-sized Direct-IO swapfile and disables conflicting ColorOS zram/hybridswap.

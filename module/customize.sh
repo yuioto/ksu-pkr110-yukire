@@ -14,8 +14,16 @@ fi
 ui_print "- Device: $(getprop ro.product.model) (prj=$(getprop ro.boot.prjname))"
 ui_print "- Kernel: $(uname -r)"
 
+RAM_MB="$(get_physical_ram_mb 2>/dev/null || echo unknown)"
+ui_print "- Detected RAM tier: ${RAM_MB} MiB (default zswap backing swap size)"
+
 if ! is_yukire_kernel; then
     ui_print "! Notice: yukire kernel not currently booted; features will auto-enable once flashed."
+fi
+
+if [ ! -e /sys/module/zswap/parameters/enabled ]; then
+    ui_print "! Notice: /sys/module/zswap not present on current kernel."
+    ui_print "  Stock ColorOS swap will remain untouched until yukire zswap kernel is booted."
 fi
 
 init_state_dir
