@@ -3,6 +3,7 @@
 
 # --- Feature toggles (1=enabled, 0=disabled) ---
 FEATURE_ZSWAP=1
+FEATURE_MGLRU=1
 
 # --- zswap + backing swap settings ---
 # Backing swap size in MiB, or "auto" to match physical RAM size (e.g. 16384 MiB on 16 GB PKR110).
@@ -33,6 +34,13 @@ ZSWAP_VM_PAGE_CLUSTER=0
 ZSWAP_VM_SWAPPINESS=80
 ZSWAP_OPLUS_VM_SWAPPINESS=80
 ZSWAP_OPLUS_DIRECT_SWAPPINESS=60
+
+# --- MGLRU settings (/sys/kernel/mm/lru_gen/*) ---
+# Bitmask for /sys/kernel/mm/lru_gen/enabled ("0x0003" enables core + page-table walk, full ARM64 cap).
+MGLRU_ENABLED="0x0003"
+
+# Working-set thrashing protection window in milliseconds (Google recommended default: 1000).
+MGLRU_MIN_TTL_MS=1000
 
 # Wait timeouts (seconds) during boot_completed synchronization with init.oplus.nandswap.sh.
 BOOT_WAIT_TIMEOUT=180

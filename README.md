@@ -17,6 +17,13 @@ Coordinates userspace swap with the `yukire` kernel's built-in `zswap` (`zstd` +
 - **Zero-gap handover**: Brings the new backing swapfile online (`mkswap` + `swapon -p 100`) **before** disabling OPlus `hybridswap` (`/sys/block/zram0/hybridswap_enable=0`), running `swapoff /dev/block/zram0`, and resetting `zram0`.
 - **VM & OPlus swappiness tuning**: Sets `vm.page-cluster=0`, `vm.swappiness=80`, and `/proc/oplus_mem/swappiness_para` (`vm_swappiness=80`, `direct_swappiness=60`).
 
+### `20-mglru`: MGLRU Full ARM64 Mode + Working-Set Thrashing Protection
+
+ColorOS 17 leaves `oplus_bsp_mglru_opt` disabled in config, Qualcomm's `init.target.rc` only sets `/sys/kernel/mm/lru_gen/enabled` to `0x0001` (core only), and `min_ttl_ms` remains `0` (no thrashing protection):
+
+- Enables `0x0003` (`core + page-table walk`, the full ARM64 capability mask; bit `0x0004` non-leaf PMD young is x86-only and automatically masked out by the kernel on ARM64).
+- Sets `min_ttl_ms=1000` (protects working-set pages accessed within the last 1 second from premature eviction, reducing `workingset_refault_file` file-cache thrashing under heavy `zswap` pressure).
+
 ## Architecture
 
 ```text
@@ -30,7 +37,8 @@ module/
 ├── config.default.sh      # Default configuration template
 ├── lib/common.sh          # Shared logging, sysfs helpers, device/RAM checks
 └── features/
-    └── 10-zswap.sh        # zswap + Direct-IO swapfile + ColorOS zram teardown
+    ├── 10-zswap.sh        # zswap + native F2FS swapfile + ColorOS zram teardown
+    └── 20-mglru.sh        # MGLRU 0x0003 + 1000ms min_ttl_ms thrashing protection
 ```
 
 To add a new companion feature, add `module/features/20-<feature>.sh` exporting any subset of:
@@ -55,18 +63,21 @@ User settings persist across module upgrades at `/data/adb/pkr110_yukire/config.
 | `ZSWAP_VM_SWAPPINESS` | `80` | `/proc/sys/vm/swappiness` |
 | `ZSWAP_OPLUS_VM_SWAPPINESS` | `80` | `vm_swappiness` in `/proc/oplus_mem/swappiness_para` |
 | `ZSWAP_OPLUS_DIRECT_SWAPPINESS` | `60` | `direct_swappiness` in `/proc/oplus_mem/swappiness_para` |
+| `FEATURE_MGLRU` | `1` | Enable/disable the `20-mglru` feature |
+| `MGLRU_ENABLED` | `"0x0003"` | `/sys/kernel/mm/lru_gen/enabled` bitmask (`0x0003` = full ARM64 MGLRU) |
+| `MGLRU_MIN_TTL_MS` | `1000` | `/sys/kernel/mm/lru_gen/min_ttl_ms` working-set protection (ms) |
 
 ## Build & Install
 
 ```bash
 umask 022
 ./build.sh
-# Output: dist/pkr110_yukire-v0.1.1.zip
+# Output: dist/pkr110_yukire-v0.2.0.zip
 ```
 
-1. Flash `dist/pkr110_yukire-v0.1.1.zip` in **KernelSU Manager** (safe to install either before or after flashing the `yukire` zswap kernel).
+1. Flash `dist/pkr110_yukire-v0.2.0.zip` in **KernelSU Manager** (safe to install either before or after flashing the `yukire` zswap kernel).
 2. Reboot.
-3. Tap **Action** in KernelSU Manager (or inspect `/data/adb/pkr110_yukire/pkr110_yukire.log`) to verify zswap, `/proc/swaps`, native F2FS swapfile status, and `zram0` teardown.
+3. Tap **Action** in KernelSU Manager (or inspect `/data/adb/pkr110_yukire/pkr110_yukire.log`) to verify zswap, `/proc/swaps`, native F2FS swapfile status, MGLRU parameters, and `zram0` teardown.
 
 ## License
 
