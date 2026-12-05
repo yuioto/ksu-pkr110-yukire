@@ -14,11 +14,8 @@ ZSWAP_MIN_FREE_MB=4096
 # Backing swapfile location (kept under /data/adb, outside ColorOS's /data/nandswap which is wiped on boot).
 ZSWAP_SWAPFILE="/data/adb/pkr110_yukire/swapfile"
 
-# Priority for the zswap backing swap device.
+# Priority for the zswap backing swapfile.
 ZSWAP_SWAP_PRIO=100
-
-# Require LOOP_SET_DIRECT_IO on the backing loop device to avoid double caching / reclaim deadlocks.
-ZSWAP_REQUIRE_DIO=1
 
 # zswap kernel parameters (/sys/module/zswap/parameters/*)
 ZSWAP_COMPRESSOR="zstd"

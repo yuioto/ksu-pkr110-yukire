@@ -1,9 +1,10 @@
 #!/system/bin/sh
-# Feature: zswap + RAM-sized Direct-IO swapfile for PKR110 (ColorOS 17 + yukire kernel).
+# Feature: zswap + RAM-sized native F2FS swapfile for PKR110 (ColorOS 17 + yukire kernel).
+# Uses native F2FS swapon (f2fs_swap_activate -> direct bdev BIOs to dm-19) instead of a loop
+# device to avoid the f2fs_ckpt <-> loop <-> kswapd0 circular reclaim deadlock under memory pressure.
 
 NANDSWAP_TOOL="/product/bin/nandswap_tool"
-# Use Toybox binaries explicitly because KernelSU runs scripts in BusyBox standalone ash
-# where BusyBox losetup lacks -s/-j and swapon option order differs.
+# Use Toybox binaries explicitly because KernelSU runs scripts in BusyBox standalone ash.
 LOSETUP_BIN="/system/bin/losetup"
 FALLOCATE_BIN="/system/bin/fallocate"
 MKSWAP_BIN="/system/bin/mkswap"
@@ -39,7 +40,12 @@ zswap_mb_to_bytes() {
     awk -v mb="$1" 'BEGIN { printf "%.0f\n", mb * 1048576 }'
 }
 
-zswap_find_loop_for_file() {
+zswap_is_active() {
+    local target="$1"
+    grep -q "^${target}[[:space:]]" /proc/swaps 2>/dev/null
+}
+
+zswap_find_legacy_loop() {
     local file="$1"
     local line
     line="$("$LOSETUP_BIN" -j "$file" 2>/dev/null | head -n 1)"
@@ -64,6 +70,7 @@ zswap_is_pinned() {
 zswap_prepare_swapfile() {
     local swapfile="$1"
     local size_mb="$2"
+    local force_recreate="${3:-0}"
     local target_bytes
     target_bytes="$(zswap_mb_to_bytes "$size_mb")"
     local min_free_mb="${ZSWAP_MIN_FREE_MB:-4096}"
@@ -72,23 +79,40 @@ zswap_prepare_swapfile() {
     mkdir -p "$(dirname "$swapfile")"
     chmod 0700 "$(dirname "$swapfile")"
 
-    if [ -f "$swapfile" ]; then
+    if zswap_is_active "$swapfile"; then
         cur_size="$(stat -c %s "$swapfile" 2>/dev/null || echo 0)"
-        if [ "$cur_size" = "$target_bytes" ] && zswap_is_pinned "$swapfile"; then
+        if [ "$cur_size" != "$target_bytes" ]; then
+            log_warn "Swapfile size changed (${cur_size}B -> ${target_bytes}B) while active; new size will apply after reboot"
+        fi
+        return 0
+    fi
+
+    # Detach any unused legacy loop device left over from older module versions.
+    local legacy_loop
+    legacy_loop="$(zswap_find_legacy_loop "$swapfile" 2>/dev/null || true)"
+    if [ -n "$legacy_loop" ]; then
+        if zswap_is_active "$legacy_loop"; then
+            log_warn "Legacy loop swap ${legacy_loop} is still active; reboot to switch to native F2FS swapfile"
+            return 2
+        fi
+        "$LOSETUP_BIN" -d "$legacy_loop" 2>/dev/null || true
+    fi
+
+    if [ "$force_recreate" != "1" ] && [ -f "$swapfile" ]; then
+        cur_size="$(stat -c %s "$swapfile" 2>/dev/null || echo 0)"
+        if [ "$cur_size" = "$target_bytes" ]; then
             chmod 0600 "$swapfile"
-            log_info "Reusing pinned swapfile: $swapfile (${size_mb} MiB)"
+            # f2fs_swap_deactivate clears FI_PIN_FILE on swapoff; re-pin before activating.
+            if [ -x "$NANDSWAP_TOOL" ] && ! zswap_is_pinned "$swapfile"; then
+                "$NANDSWAP_TOOL" -s1 "$swapfile" >/dev/null 2>&1 || true
+            fi
+            log_info "Reusing existing swapfile: $swapfile (${size_mb} MiB)"
             return 0
         fi
-        local existing_loop
-        existing_loop="$(zswap_find_loop_for_file "$swapfile" 2>/dev/null || true)"
-        if [ -n "$existing_loop" ]; then
-            if grep -q "^${existing_loop}[[:space:]]" /proc/swaps 2>/dev/null; then
-                log_warn "Swapfile size changed (${cur_size}B -> ${target_bytes}B) while active on ${existing_loop}; new size will apply after reboot"
-                return 0
-            fi
-            "$LOSETUP_BIN" -d "$existing_loop" 2>/dev/null || true
-        fi
         log_info "Recreating swapfile (current=${cur_size}B, target=${target_bytes}B)"
+        rm -f "$swapfile"
+    elif [ "$force_recreate" = "1" ]; then
+        log_info "Forcing fresh section-aligned swapfile recreation: $swapfile (${size_mb} MiB)"
         rm -f "$swapfile"
     fi
 
@@ -102,6 +126,7 @@ zswap_prepare_swapfile() {
     : > "$swapfile" || return 1
     chmod 0600 "$swapfile"
 
+    # Follow F2FS swapfile sequence: creat -> F2FS_IOC_SET_PIN_FILE -> fallocate for 2 MiB alignment.
     if [ -x "$NANDSWAP_TOOL" ]; then
         if ! "$NANDSWAP_TOOL" -s1 "$swapfile" >/dev/null 2>&1; then
             log_err "Failed to pin swapfile on F2FS: $swapfile"
@@ -131,77 +156,51 @@ zswap_prepare_swapfile() {
         return 1
     fi
 
-    log_info "Created pinned swapfile: $swapfile (${size_mb} MiB)"
+    log_info "Created pinned F2FS swapfile: $swapfile (${size_mb} MiB)"
     return 0
 }
 
-zswap_attach_and_swapon() {
+zswap_activate_swapfile() {
     local swapfile="$1"
+    local size_mb="$2"
     local prio="${ZSWAP_SWAP_PRIO:-100}"
-    local loop_dev loop_name dio_val
 
-    loop_dev="$(zswap_find_loop_for_file "$swapfile")"
-    if [ -n "$loop_dev" ]; then
-        if grep -q "^${loop_dev}[[:space:]]" /proc/swaps 2>/dev/null; then
-            log_info "Backing swap already active on $loop_dev"
+    if zswap_is_active "$swapfile"; then
+        log_info "Native swapfile already active: $swapfile"
+        return 0
+    fi
+
+    if "$MKSWAP_BIN" "$swapfile" >/dev/null 2>&1 && "$SWAPON_BIN" -p "$prio" "$swapfile" 2>/dev/null; then
+        if zswap_is_active "$swapfile"; then
+            rm -f "${STATE_DIR}/zswap_loop_dev"
+            log_info "Activated native F2FS swapfile: $swapfile (prio=$prio, direct bdev I/O)"
             return 0
         fi
-    else
-        local attempt=0
-        while [ "$attempt" -lt 3 ]; do
-            loop_dev="$("$LOSETUP_BIN" -f -s "$swapfile" 2>/dev/null)"
-            case "$loop_dev" in
-                /dev/block/loop*) break ;;
-            esac
-            loop_dev=""
-            sleep 1
-            attempt=$((attempt + 1))
-        done
     fi
 
-    if [ -z "$loop_dev" ]; then
-        log_err "Failed to attach loop device for $swapfile"
+    # Retry once with a freshly allocated pinned file in case F2FS GC fragmented an unpinned file.
+    log_warn "Initial swapon failed on $swapfile; retrying with freshly allocated pinned file"
+    if ! zswap_prepare_swapfile "$swapfile" "$size_mb" 1; then
         return 1
     fi
 
-    loop_name="${loop_dev##*/}"
-    dio_val="$(cat "/sys/block/${loop_name}/loop/dio" 2>/dev/null || echo 0)"
-    if [ "$dio_val" != "1" ] && [ -x "$NANDSWAP_TOOL" ]; then
-        "$NANDSWAP_TOOL" -l "$loop_dev" >/dev/null 2>&1 || true
-        dio_val="$(cat "/sys/block/${loop_name}/loop/dio" 2>/dev/null || echo 0)"
-    fi
-
-    if [ "$dio_val" != "1" ]; then
-        if [ "${ZSWAP_REQUIRE_DIO:-1}" = "1" ]; then
-            log_err "LOOP_SET_DIRECT_IO failed on $loop_dev (dio=$dio_val); aborting to avoid reclaim deadlock"
-            "$LOSETUP_BIN" -d "$loop_dev" 2>/dev/null || true
-            return 1
-        fi
-        log_warn "Direct I/O not active on $loop_dev (dio=$dio_val), continuing as configured"
-    else
-        log_info "Loop Direct I/O verified on $loop_dev"
-    fi
-
-    if ! "$MKSWAP_BIN" "$loop_dev" >/dev/null 2>&1; then
-        log_err "mkswap failed on $loop_dev"
-        "$LOSETUP_BIN" -d "$loop_dev" 2>/dev/null || true
+    if ! "$MKSWAP_BIN" "$swapfile" >/dev/null 2>&1; then
+        log_err "mkswap failed on $swapfile"
         return 1
     fi
 
-    if ! "$SWAPON_BIN" -p "$prio" "$loop_dev" 2>/dev/null; then
-        log_err "swapon failed on $loop_dev (prio=$prio)"
-        "$LOSETUP_BIN" -d "$loop_dev" 2>/dev/null || true
+    if ! "$SWAPON_BIN" -p "$prio" "$swapfile" 2>/dev/null; then
+        log_err "swapon failed on $swapfile (prio=$prio)"
         return 1
     fi
 
-    if ! grep -q "^${loop_dev}[[:space:]]" /proc/swaps 2>/dev/null; then
-        log_err "Swap device $loop_dev not visible in /proc/swaps after swapon"
-        "$LOSETUP_BIN" -d "$loop_dev" 2>/dev/null || true
+    if ! zswap_is_active "$swapfile"; then
+        log_err "Swapfile $swapfile not visible in /proc/swaps after swapon"
         return 1
     fi
 
-    printf '%s\n' "$loop_dev" > "${STATE_DIR}/zswap_loop_dev"
-    log_info "Activated zswap backing swap: $loop_dev (prio=$prio, dio=$dio_val)"
+    rm -f "${STATE_DIR}/zswap_loop_dev"
+    log_info "Activated native F2FS swapfile after recreate: $swapfile (prio=$prio, direct bdev I/O)"
     return 0
 }
 
@@ -230,7 +229,7 @@ zswap_disable_coloros_zram() {
         fi
     fi
 
-    if grep -q '^/dev/block/zram0[[:space:]]' /proc/swaps 2>/dev/null; then
+    if zswap_is_active "/dev/block/zram0"; then
         if "$SWAPOFF_BIN" /dev/block/zram0 2>/dev/null; then
             log_info "Disabled swap on /dev/block/zram0"
         else
@@ -279,12 +278,16 @@ feature_zswap_service() {
     zswap_configure_params
 
     local swapfile="${ZSWAP_SWAPFILE:-/data/adb/pkr110_yukire/swapfile}"
-    if ! zswap_prepare_swapfile "$swapfile" "$size_mb"; then
+    local prep_rc=0
+    zswap_prepare_swapfile "$swapfile" "$size_mb" || prep_rc=$?
+    if [ "$prep_rc" -eq 2 ]; then
+        return 0
+    elif [ "$prep_rc" -ne 0 ]; then
         log_err "Aborting zswap switch; stock ColorOS swap left intact"
         return 1
     fi
 
-    if ! zswap_attach_and_swapon "$swapfile"; then
+    if ! zswap_activate_swapfile "$swapfile" "$size_mb"; then
         log_err "Aborting zswap switch; stock ColorOS swap left intact"
         return 1
     fi
@@ -318,14 +321,21 @@ feature_zswap_status() {
     cat /proc/swaps 2>/dev/null
 
     local swapfile="${ZSWAP_SWAPFILE:-/data/adb/pkr110_yukire/swapfile}"
-    local loop_dev
-    loop_dev="$(zswap_find_loop_for_file "$swapfile" 2>/dev/null)"
-    if [ -n "$loop_dev" ]; then
-        local loop_name="${loop_dev##*/}"
+    if [ -f "$swapfile" ]; then
         echo ""
-        echo "=== Backing Loop ==="
+        echo "=== Backing Swapfile ==="
         echo "file:   $swapfile ($(stat -c %s "$swapfile" 2>/dev/null || echo 0) B)"
-        echo "device: $loop_dev (dio=$(cat "/sys/block/${loop_name}/loop/dio" 2>/dev/null || echo '?'))"
+        if zswap_is_active "$swapfile"; then
+            echo "mode:   native F2FS direct bdev I/O (active)"
+        else
+            local legacy_loop
+            legacy_loop="$(zswap_find_legacy_loop "$swapfile" 2>/dev/null || true)"
+            if [ -n "$legacy_loop" ]; then
+                echo "mode:   legacy loop $legacy_loop (reboot to migrate to native F2FS swapfile)"
+            else
+                echo "mode:   inactive"
+            fi
+        fi
     fi
 
     echo ""
@@ -348,13 +358,16 @@ feature_zswap_status() {
 
 feature_zswap_uninstall() {
     local swapfile="${ZSWAP_SWAPFILE:-/data/adb/pkr110_yukire/swapfile}"
-    local loop_dev
-    loop_dev="$(zswap_find_loop_for_file "$swapfile" 2>/dev/null)"
-    if [ -n "$loop_dev" ]; then
-        if grep -q "^${loop_dev}[[:space:]]" /proc/swaps 2>/dev/null; then
-            "$SWAPOFF_BIN" "$loop_dev" 2>/dev/null || true
+    if zswap_is_active "$swapfile"; then
+        "$SWAPOFF_BIN" "$swapfile" 2>/dev/null || true
+    fi
+    local legacy_loop
+    legacy_loop="$(zswap_find_legacy_loop "$swapfile" 2>/dev/null || true)"
+    if [ -n "$legacy_loop" ]; then
+        if zswap_is_active "$legacy_loop"; then
+            "$SWAPOFF_BIN" "$legacy_loop" 2>/dev/null || true
         fi
-        "$LOSETUP_BIN" -d "$loop_dev" 2>/dev/null || true
+        "$LOSETUP_BIN" -d "$legacy_loop" 2>/dev/null || true
     fi
     rm -f "$swapfile" "${STATE_DIR}/zswap_loop_dev"
 }

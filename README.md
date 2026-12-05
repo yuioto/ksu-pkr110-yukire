@@ -6,15 +6,15 @@ Designed with a modular `features/NN-<name>.sh` architecture so future PKR110 + 
 
 ## Features
 
-### `10-zswap`: zswap + RAM-sized Direct-IO Swapfile
+### `10-zswap`: zswap + RAM-sized Native F2FS Swapfile
 
 Coordinates userspace swap with the `yukire` kernel's built-in `zswap` (`zstd` + `zsmalloc` + `exclusive_loads`):
 
 - **Safe ColorOS boot ordering**: Waits for `sys.boot_completed=1` and `/product/bin/init.oplus.nandswap.sh` (`sys.oplus.nandswap.init=true`, service `stopped`) before switching swap, eliminating races with ColorOS `hybridswap` initialization.
 - **Graceful kernel detection**: Checks `/sys/module/zswap/parameters/enabled`; if not present (for example before flashing the `yukire` zswap kernel), logs a notice and leaves stock ColorOS `zram0`/`hybridswap` untouched.
 - **RAM-sized backing swap (`auto`)**: Automatically detects physical RAM tier from `MemTotal` (e.g. `16384 MiB` on the 16 GB PKR110, `12288 MiB` on 12 GB, `24576 MiB` on 24 GB), overridable via config.
-- **F2FS `inlinecrypt` + Direct I/O safe**: Allocates `/data/adb/pkr110_yukire/swapfile` (outside ColorOS's `/data/nandswap`, which `init.oplus.nandswap.rc` wipes on every boot), pins blocks via `/product/bin/nandswap_tool -s1` (`F2FS_IOC_SET_PIN_FILE`), preallocates with `fallocate`, attaches a loop device, and enables `LOOP_SET_DIRECT_IO` (`nandswap_tool -l`) to prevent double page-caching and memory reclaim deadlocks.
-- **Zero-gap handover**: Brings the new backing swap online (`mkswap` + `swapon -p 100`) **before** disabling OPlus `hybridswap` (`/sys/block/zram0/hybridswap_enable=0`), running `swapoff /dev/block/zram0`, and resetting `zram0`.
+- **Native F2FS swapfile (deadlock-free direct bdev I/O)**: Allocates `/data/adb/pkr110_yukire/swapfile` (outside ColorOS's `/data/nandswap`, which `init.oplus.nandswap.rc` wipes on every boot), pins blocks via `/product/bin/nandswap_tool -s1` (`F2FS_IOC_SET_PIN_FILE`), preallocates section-aligned extents with `fallocate`, and activates swap **directly** via `swapon` (`f2fs_swap_activate()`). Swap I/O submits raw BIOs straight to `/dev/block/dm-19` (`userdata` `dm-default-key` hardware encryption) without going through a `loop` device or F2FS write/checkpoint locks, preventing `f2fs_ckpt` ↔ `loop` ↔ `kswapd0` reclaim deadlocks under heavy memory pressure.
+- **Zero-gap handover**: Brings the new backing swapfile online (`mkswap` + `swapon -p 100`) **before** disabling OPlus `hybridswap` (`/sys/block/zram0/hybridswap_enable=0`), running `swapoff /dev/block/zram0`, and resetting `zram0`.
 - **VM & OPlus swappiness tuning**: Sets `vm.page-cluster=0`, `vm.swappiness=80`, and `/proc/oplus_mem/swappiness_para` (`vm_swappiness=80`, `direct_swappiness=60`).
 
 ## Architecture
@@ -61,12 +61,12 @@ User settings persist across module upgrades at `/data/adb/pkr110_yukire/config.
 ```bash
 umask 022
 ./build.sh
-# Output: dist/pkr110_yukire-v0.1.0.zip
+# Output: dist/pkr110_yukire-v0.1.1.zip
 ```
 
-1. Flash `dist/pkr110_yukire-v0.1.0.zip` in **KernelSU Manager** (safe to install either before or after flashing the `yukire` zswap kernel).
+1. Flash `dist/pkr110_yukire-v0.1.1.zip` in **KernelSU Manager** (safe to install either before or after flashing the `yukire` zswap kernel).
 2. Reboot.
-3. Tap **Action** in KernelSU Manager (or inspect `/data/adb/pkr110_yukire/pkr110_yukire.log`) to verify zswap, `/proc/swaps`, Direct-IO loop status, and `zram0` teardown.
+3. Tap **Action** in KernelSU Manager (or inspect `/data/adb/pkr110_yukire/pkr110_yukire.log`) to verify zswap, `/proc/swaps`, native F2FS swapfile status, and `zram0` teardown.
 
 ## License
 
