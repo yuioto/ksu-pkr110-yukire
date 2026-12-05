@@ -212,7 +212,10 @@ zswap_configure_params() {
     write_node "${zdir}/accept_threshold_percent" "${ZSWAP_ACCEPT_THRESHOLD_PERCENT:-90}"
     write_node "${zdir}/same_filled_pages_enabled" "${ZSWAP_SAME_FILLED_PAGES:-Y}"
     write_node "${zdir}/exclusive_loads" "${ZSWAP_EXCLUSIVE_LOADS:-Y}"
-    write_node "${zdir}/enabled" "Y"
+}
+
+zswap_set_enabled() {
+    write_node "/sys/module/zswap/parameters/enabled" "$1"
 }
 
 zswap_disable_coloros_zram() {
@@ -292,6 +295,9 @@ feature_zswap_service() {
         return 1
     fi
 
+    # Enable zswap only after the native backing swapfile is confirmed online,
+    # then tear down ColorOS zram0/hybridswap so zswap never stacks on zram0.
+    zswap_set_enabled "Y"
     zswap_disable_coloros_zram
     zswap_tune_vm
     log_info "zswap setup completed successfully"
@@ -358,6 +364,7 @@ feature_zswap_status() {
 
 feature_zswap_uninstall() {
     local swapfile="${ZSWAP_SWAPFILE:-/data/adb/pkr110_yukire/swapfile}"
+    [ -w /sys/module/zswap/parameters/enabled ] && printf 'N\n' > /sys/module/zswap/parameters/enabled 2>/dev/null || true
     if zswap_is_active "$swapfile"; then
         "$SWAPOFF_BIN" "$swapfile" 2>/dev/null || true
     fi
