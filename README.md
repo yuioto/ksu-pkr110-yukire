@@ -24,6 +24,13 @@ ColorOS 17 leaves `oplus_bsp_mglru_opt` disabled in config, Qualcomm's `init.tar
 - Enables `0x0003` (`core + page-table walk`, the full ARM64 capability mask; bit `0x0004` non-leaf PMD young is x86-only and automatically masked out by the kernel on ARM64).
 - Sets `min_ttl_ms=1000` (protects working-set pages accessed within the last 1 second from premature eviction, reducing `workingset_refault_file` file-cache thrashing under heavy `zswap` pressure).
 
+### `30-net`: BBR + `fq` Network Congestion Control
+
+The GKI kernel already ships with `CONFIG_TCP_CONG_BBR=y` and `CONFIG_NET_SCH_FQ=y`, but defaults to `cubic`:
+
+- Sets `/proc/sys/net/core/default_qdisc` to `fq` and `/proc/sys/net/ipv4/tcp_congestion_control` to `bbr` in both `post-fs-data` (so newly brought-up `wlan0`/`rmnet_data*` interfaces inherit `fq` pacing) and `late_start service` (in case ColorOS init overrides sysctls during boot).
+- Gracefully validates `tcp_available_congestion_control` before switching and restores stock `cubic` / `fq_codel` on uninstall.
+
 ## Architecture
 
 ```text
@@ -38,10 +45,11 @@ module/
 ├── lib/common.sh          # Shared logging, sysfs helpers, device/RAM checks
 └── features/
     ├── 10-zswap.sh        # zswap + native F2FS swapfile + ColorOS zram teardown
-    └── 20-mglru.sh        # MGLRU 0x0003 + 1000ms min_ttl_ms thrashing protection
+    ├── 20-mglru.sh        # MGLRU 0x0003 + 1000ms min_ttl_ms thrashing protection
+    └── 30-net.sh          # BBR TCP congestion control + fq default qdisc
 ```
 
-To add a new companion feature, add `module/features/20-<feature>.sh` exporting any subset of:
+To add a new companion feature, add `module/features/NN-<feature>.sh` exporting any subset of:
 - `feature_<feature>_post_fs_data`
 - `feature_<feature>_service`
 - `feature_<feature>_status`
@@ -66,18 +74,21 @@ User settings persist across module upgrades at `/data/adb/pkr110_yukire/config.
 | `FEATURE_MGLRU` | `1` | Enable/disable the `20-mglru` feature |
 | `MGLRU_ENABLED` | `"0x0003"` | `/sys/kernel/mm/lru_gen/enabled` bitmask (`0x0003` = full ARM64 MGLRU) |
 | `MGLRU_MIN_TTL_MS` | `1000` | `/sys/kernel/mm/lru_gen/min_ttl_ms` working-set protection (ms) |
+| `FEATURE_NET` | `1` | Enable/disable the `30-net` feature |
+| `NET_DEFAULT_QDISC` | `"fq"` | `/proc/sys/net/core/default_qdisc` (`fq` pairs with BBR pacing) |
+| `NET_TCP_CONG` | `"bbr"` | `/proc/sys/net/ipv4/tcp_congestion_control` (`bbr` or stock `cubic`) |
 
 ## Build & Install
 
 ```bash
 umask 022
 ./build.sh
-# Output: dist/pkr110_yukire-v0.2.1.zip
+# Output: dist/pkr110_yukire-v0.2.2.zip
 ```
 
-1. Flash `dist/pkr110_yukire-v0.2.1.zip` in **KernelSU Manager** (safe to install either before or after flashing the `yukire` zswap kernel).
+1. Flash `dist/pkr110_yukire-v0.2.2.zip` in **KernelSU Manager** (safe to install either before or after flashing the `yukire` zswap kernel).
 2. Reboot.
-3. Tap **Action** in KernelSU Manager (or inspect `/data/adb/pkr110_yukire/pkr110_yukire.log`) to verify zswap, `/proc/swaps`, native F2FS swapfile status, MGLRU parameters, and `zram0` teardown.
+3. Tap **Action** in KernelSU Manager (or inspect `/data/adb/pkr110_yukire/pkr110_yukire.log`) to verify zswap, `/proc/swaps`, native F2FS swapfile status, MGLRU parameters, BBR + `fq` networking, and `zram0` teardown.
 
 ## License
 

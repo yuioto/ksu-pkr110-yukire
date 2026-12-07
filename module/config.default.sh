@@ -4,6 +4,7 @@
 # --- Feature toggles (1=enabled, 0=disabled) ---
 FEATURE_ZSWAP=1
 FEATURE_MGLRU=1
+FEATURE_NET=1
 
 # --- zswap + backing swap settings ---
 # Backing swap size in MiB, or "auto" to match physical RAM size (e.g. 16384 MiB on 16 GB PKR110).
@@ -41,6 +42,13 @@ MGLRU_ENABLED="0x0003"
 
 # Working-set thrashing protection window in milliseconds (Google recommended default: 1000).
 MGLRU_MIN_TTL_MS=1000
+
+# --- Network settings (/proc/sys/net/*) ---
+# Default qdisc ("fq" pairs with BBR pacing; switch to "fq_codel" if preferring lower pacing timer activity).
+NET_DEFAULT_QDISC="fq"
+
+# TCP congestion control algorithm ("bbr" or stock "cubic").
+NET_TCP_CONG="bbr"
 
 # Wait timeouts (seconds) during boot_completed synchronization with init.oplus.nandswap.sh.
 BOOT_WAIT_TIMEOUT=180
